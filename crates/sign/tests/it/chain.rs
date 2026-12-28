@@ -33,6 +33,7 @@ fn basic_constraints(ca: bool, path_len: Option<u64>) -> Vec<u8> {
 
 const DIGITAL_SIGNATURE: u8 = 0x80;
 const KEY_CERT_SIGN: u8 = 0x04;
+const CRL_SIGN: u8 = 0x02;
 
 fn key_usage(bits: u8) -> Vec<u8> {
     ext("2.5.29.15", &der::tlv(tag::BIT_STRING, &[1, bits]))
@@ -79,7 +80,7 @@ fn issue(cn: &str, issuer: Option<&Party>, valid: (u32, u32), extensions: &[Vec<
 const FOREVER: (u32, u32) = (2020, 2040);
 
 fn root() -> Party {
-    issue("Test Root", None, FOREVER, &[basic_constraints(true, None), key_usage(KEY_CERT_SIGN)])
+    issue("Test Root", None, FOREVER, &[basic_constraints(true, None), key_usage(KEY_CERT_SIGN | CRL_SIGN)])
 }
 
 fn ca(cn: &str, under: &Party, path_len: Option<u64>) -> Party {
@@ -399,13 +400,73 @@ fn crl_revoking(issuer: &Party, serial: &[u8]) -> CertificateList {
     crl_revoking_in(issuer, serial, (day(6), day(7)))
 }
 
-/// A CRL from `issuer` revoking `serial` in May, current through the `window` given.
-fn crl_revoking_in(issuer: &Party, serial: &[u8], window: (Time, Time)) -> CertificateList {
+/// A CRL from `issuer` optionally revoking `serial` in May, current through the `window` given.
+fn crl_in(issuer: &Party, revoked_serial: Option<&[u8]>, window: (Time, Time)) -> CertificateList {
     let alg = issuer.key.signature_algorithm(DigestAlg::Sha256);
-    let entries = der::seq(&[&der::seq(&[&der::uint(serial), &day(5).encode()])]);
-    let tbs = der::seq(&[&der::int(1), &alg, &issuer.name.raw, &window.0.encode(), &window.1.encode(), &entries]);
+    let mut fields = vec![der::int(1), alg.clone(), issuer.name.raw.clone(), window.0.encode(), window.1.encode()];
+    if let Some(serial) = revoked_serial {
+        fields.push(der::seq(&[&der::seq(&[&der::uint(serial), &day(5).encode()])]));
+    }
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    let tbs = der::seq(&refs);
     let sig = issuer.key.sign(DigestAlg::Sha256, &tbs).unwrap();
     CertificateList::parse(&der::seq(&[&tbs, &alg, &der::bit_string(&sig)])).unwrap()
+}
+
+/// A CRL from `issuer` revoking `serial` in May, current through the `window` given.
+fn crl_revoking_in(issuer: &Party, serial: &[u8], window: (Time, Time)) -> CertificateList {
+    crl_in(issuer, Some(serial), window)
+}
+
+/// Issue #11413: when a CRL issuer certificate carries a `keyUsage` extension, it must include
+/// `cRLSign` (bit 6, RFC 5280 §4.2.1.3, §6.3.3(g)); an issuer without `keyUsage` stays accepted.
+#[test]
+fn a_crl_issuer_with_key_usage_must_allow_crl_signing() {
+    let at = day(6);
+    let window = (day(6), day(7));
+    let later = (Time { year: 2026, month: 12, day: 1, hour: 12, minute: 0, second: 0 }, time(2027));
+    let ocsp_signing = extended_key_usage(&["1.3.6.1.5.5.7.3.9"]);
+    let revoked = RevocationStatus::Revoked { at: day(5) };
+
+    let check_issuer = |issuer: &Party, expect_accepted: bool| {
+        let signer = end_entity("Signer", issuer);
+        let responder = issue("Responder", Some(issuer), FOREVER, &[key_usage(DIGITAL_SIGNATURE), ocsp_signing.clone()]);
+        let clean = crl_in(issuer, None, window);
+        let rev = crl_revoking_in(issuer, &signer.cert.serial, window);
+        let later_rev = crl_revoking_in(issuer, &signer.cert.serial, later);
+        let ocsp = delegated_ocsp(&signer.cert, issuer, &responder, at);
+        let resp_crl = crl_revoking_in(issuer, &responder.cert.serial, window);
+        let crls = ResponderCrls::new(&[resp_crl], &issuer.cert, true);
+        if expect_accepted {
+            assert_eq!(clean.check(&signer.cert, &issuer.cert, at), RevocationStatus::Good);
+            assert_eq!(rev.check(&signer.cert, &issuer.cert, at), revoked);
+            assert_eq!(later_rev.check(&signer.cert, &issuer.cert, at), revoked);
+            assert_eq!(ocsp.check_with_crls(&signer.cert, &issuer.cert, at, &crls), RevocationStatus::Unknown);
+        } else {
+            assert_eq!(clean.check(&signer.cert, &issuer.cert, at), RevocationStatus::Unknown);
+            assert_eq!(rev.check(&signer.cert, &issuer.cert, at), RevocationStatus::Unknown);
+            assert_eq!(later_rev.check(&signer.cert, &issuer.cert, at), RevocationStatus::Unknown);
+            assert_eq!(ocsp.check_with_crls(&signer.cert, &issuer.cert, at, &crls), revoked);
+        }
+    };
+
+    // keyCertSign without cRLSign must be rejected.
+    let cert_sign_only = issue("No CRLSign CA", None, FOREVER, &[basic_constraints(true, None), key_usage(KEY_CERT_SIGN)]);
+    check_issuer(&cert_sign_only, false);
+
+    // Unreadable keyUsage (parses as Some(0)) must also be rejected.
+    let bad_usage = issue("Bad KeyUsage CA", None, FOREVER, &[basic_constraints(true, None), ext("2.5.29.15", &[0xff, 0x00])]);
+    assert_eq!(bad_usage.cert.key_usage, Some(0));
+    check_issuer(&bad_usage, false);
+
+    // keyCertSign with cRLSign is accepted.
+    let with_crl_sign = issue("CRLSign CA", None, FOREVER, &[basic_constraints(true, None), key_usage(KEY_CERT_SIGN | CRL_SIGN)]);
+    check_issuer(&with_crl_sign, true);
+
+    // Absent keyUsage stays accepted.
+    let no_key_usage = issue("No KeyUsage CA", None, FOREVER, &[basic_constraints(true, None)]);
+    assert_eq!(no_key_usage.cert.key_usage, None);
+    check_issuer(&no_key_usage, true);
 }
 
 /// Issue #7927: a delegated responder's word counts only while its own certificate is valid and

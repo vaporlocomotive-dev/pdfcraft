@@ -143,6 +143,15 @@ fn verify_signature(signed: &[u8], alg_raw: &[u8], signature: &[u8], key: &Publi
     key.verify(scheme, digest, &d, signature).unwrap_or(false)
 }
 
+/// keyUsage bit 6 (`cRLSign`, RFC 5280 §4.2.1.3).
+const KEY_USAGE_CRL_SIGN: u16 = 1 << 6;
+
+/// Whether `issuer` may sign CRLs (RFC 5280 §6.3.3(g)): when a `keyUsage` extension is present,
+/// it must include `cRLSign`. A certificate without a `keyUsage` extension stays accepted.
+fn may_sign_crl(issuer: &Certificate) -> bool {
+    issuer.key_usage.is_none_or(|u| u & KEY_USAGE_CRL_SIGN != 0)
+}
+
 // ── X.509 CertificateList (CRL) ─────────────────────────────────────────────────────────────
 
 /// A parsed CRL (RFC 5280 §5.1).
@@ -211,12 +220,16 @@ impl CertificateList {
     }
 
     /// Check `cert` against this CRL at `at`. The CRL must be issued by `cert`'s issuer, its
-    /// signature must verify with the issuer's key. An entry dated at or before `at` revokes
-    /// whatever the CRL's own window: a list issued later, as long-term validation evidence
-    /// is, still proves the revocation, unless the entry is a `certificateHold` or a
-    /// `removeFromCRL`, neither of which is permanent. Otherwise `at` must fall inside its window.
+    /// issuer's key usage (when present) must allow `cRLSign`, and its signature must verify with
+    /// the issuer's key. An entry dated at or before `at` revokes whatever the CRL's own window: a
+    /// list issued later, as long-term validation evidence is, still proves the revocation, unless
+    /// the entry is a `certificateHold` or a `removeFromCRL`, neither of which is permanent.
+    /// Otherwise `at` must fall inside its window.
     pub fn check(&self, cert: &Certificate, issuer: &Certificate, at: Time) -> RevocationStatus {
         if self.issuer_raw != issuer.subject.raw || issuer.subject.raw != cert.issuer.raw {
+            return RevocationStatus::Unknown;
+        }
+        if !may_sign_crl(issuer) {
             return RevocationStatus::Unknown;
         }
         if !verify_signature(&self.tbs, &self.sig_alg, &self.signature, &issuer.public_key) {
@@ -260,10 +273,13 @@ impl ResponderCrls {
         kept
     }
 
-    /// Keep `list`'s revoked serials when `issuer` issued and signed it, so a caller can drop
-    /// the list itself before reading the next.
+    /// Keep `list`'s revoked serials when `issuer` issued and signed it and may sign CRLs, so a
+    /// caller can drop the list itself before reading the next.
     pub fn add(&mut self, list: &CertificateList, issuer: &Certificate) {
-        if list.issuer_raw == issuer.subject.raw && verify_signature(&list.tbs, &list.sig_alg, &list.signature, &issuer.public_key) {
+        if list.issuer_raw == issuer.subject.raw
+            && may_sign_crl(issuer)
+            && verify_signature(&list.tbs, &list.sig_alg, &list.signature, &issuer.public_key)
+        {
             self.serials.extend(list.revoked.iter().map(|(serial, _)| strip(serial).to_vec()));
         }
     }
